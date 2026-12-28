@@ -1,0 +1,618 @@
+esphome:
+  name: stacja-pogodowa
+  friendly_name: Stacja Pogodowa
+  name_add_mac_suffix: true
+  on_boot:
+    priority: -100
+    then:
+      - delay: 2s
+      - script.execute: log_device_identity
+
+esp32:
+  board: esp32-c3-devkitm-1
+  framework:
+    type: esp-idf
+    advanced:
+      flash_chip: generic
+
+logger:
+  level: INFO
+  hardware_uart: USB_SERIAL_JTAG
+
+api:
+  reboot_timeout: 0s
+
+ota:
+  - platform: esphome
+
+status_led:
+  pin:
+    number: GPIO8
+    inverted: true
+
+wifi:
+  output_power: 11dB
+  power_save_mode: none
+  ap:
+    ap_timeout: 45s
+    # Opcjonalnie ustaw hasło AP (min. 8 znaków):
+    # password: "warsztaty123"
+
+captive_portal:
+
+web_server:
+  port: 80
+  version: 3
+  local: true
+  sorting_groups:
+    - id: group_sensors
+      name: "Pomiary"
+      sorting_weight: 10
+    - id: group_links
+      name: "Linki i rejestracja"
+      sorting_weight: 15
+    - id: group_config
+      name: "Konfiguracja (ID i wysyłka)"
+      sorting_weight: 20
+    - id: group_diag
+      name: "Diagnostyka"
+      sorting_weight: 30
+
+http_request:
+  useragent: esphome-pms5003-c3/1.0
+  timeout: 10s
+  verify_ssl: false
+
+# Magistrala I2C dla SHT40
+i2c:
+  sda: GPIO6
+  scl: GPIO7
+  frequency: 100kHz
+  scan: true
+
+# Magistrala UART dla PMS5003 (9600 bps, logika 3.3V)
+uart:
+  rx_pin: GPIO20
+  tx_pin: GPIO21
+  baud_rate: 9600
+
+debug:
+  update_interval: 60s
+
+globals:
+  - id: active_x_sensor
+    type: std::string
+    restore_value: false
+    initial_value: '""'
+  - id: active_osm_token
+    type: std::string
+    restore_value: false
+    initial_value: '""'
+
+# ============================================================================
+# CZUJNIKI
+# ============================================================================
+sensor:
+  - platform: pmsx003
+    type: PMSX003
+    update_interval: 60s
+    pm_1_0:
+      name: "PM 1.0"
+      id: pm_1_0
+      accuracy_decimals: 0
+      web_server:
+        sorting_group_id: group_sensors
+        sorting_weight: 1
+    pm_2_5:
+      name: "PM 2.5"
+      id: pm_2_5
+      accuracy_decimals: 0
+      web_server:
+        sorting_group_id: group_sensors
+        sorting_weight: 2
+    pm_10_0:
+      name: "PM 10.0"
+      id: pm_10_0
+      accuracy_decimals: 0
+      web_server:
+        sorting_group_id: group_sensors
+        sorting_weight: 3
+
+  - platform: sht4x
+    id: sht40_sensor
+    address: 0x44
+    precision: High
+    # Impuls grzałki 0.11s (110 mW) raz na ok. 2 minuty, wykonywany PO odczycie pomiaru:
+    heater_power: Med
+    heater_time: Short
+    heater_max_duty: 0.001
+    update_interval: 60s
+    temperature:
+      name: "Temperatura"
+      id: temp_sht40
+      accuracy_decimals: 2
+      web_server:
+        sorting_group_id: group_sensors
+        sorting_weight: 4
+    humidity:
+      name: "Wilgotność"
+      id: hum_sht40
+      accuracy_decimals: 1
+      web_server:
+        sorting_group_id: group_sensors
+        sorting_weight: 5
+
+  - platform: wifi_signal
+    name: "Sygnał Wi-Fi"
+    update_interval: 60s
+    web_server:
+      sorting_group_id: group_diag
+
+  - platform: debug
+    free:
+      name: "Heap Free"
+      web_server:
+        sorting_group_id: group_diag
+
+# ============================================================================
+# IDENTYFIKATORY, LINKI I DIAGNOSTYKA
+# ============================================================================
+text_sensor:
+  - platform: template
+    name: "ID do rejestracji Sensor.Community (typ: esp32)"
+    id: sensor_community_id
+    update_interval: 300s
+    lambda: |-
+      return get_mac_address();
+    web_server:
+      sorting_group_id: group_config
+      sorting_weight: 1
+
+  - platform: template
+    name: "Wykresy Madavi (live)"
+    id: link_madavi
+    entity_category: diagnostic
+    update_interval: 15s
+    lambda: |-
+      auto trim = [](std::string s) {
+        size_t a = s.find_first_not_of(" \t\r\n");
+        if (a == std::string::npos) return std::string("");
+        size_t b = s.find_last_not_of(" \t\r\n");
+        return s.substr(a, b - a + 1);
+      };
+      std::string custom = trim(id(custom_sc_id).state);
+      std::string xid = custom.empty() ? ("esp32-" + get_mac_address()) : custom;
+      return "https://api-rrd.madavi.de:3000/grafana/d/GUaL5aZMz/pm-sensors?var-chipID=" + xid;
+    web_server:
+      sorting_group_id: group_links
+      sorting_weight: 1
+
+  - platform: template
+    name: "Rejestracja Sensor.Community"
+    entity_category: diagnostic
+    update_interval: 3600s
+    lambda: |-
+      return std::string("https://devices.sensor.community/");
+    web_server:
+      sorting_group_id: group_links
+      sorting_weight: 2
+
+  - platform: template
+    name: "Portal openSenseMap"
+    id: link_osm
+    entity_category: diagnostic
+    update_interval: 15s
+    lambda: |-
+      auto trim = [](std::string s) {
+        size_t a = s.find_first_not_of(" \t\r\n");
+        if (a == std::string::npos) return std::string("");
+        size_t b = s.find_last_not_of(" \t\r\n");
+        return s.substr(a, b - a + 1);
+      };
+      std::string box = trim(id(osm_box_id).state);
+      if (!box.empty()) {
+        return "https://opensensemap.org/explore/" + box;
+      }
+      return std::string("https://opensensemap.org/");
+    web_server:
+      sorting_group_id: group_links
+      sorting_weight: 3
+
+  - platform: wifi_info
+    ip_address:
+      name: "Adres IP"
+      on_value:
+        then:
+          - lambda: |-
+              if (!x.empty() && x != "0.0.0.0") {
+                ESP_LOGI("stacja", "=========================================");
+                ESP_LOGI("stacja", "Polaczono z Wi-Fi!");
+                ESP_LOGI("stacja", "Adres IP:  http://%s", x.c_str());
+                ESP_LOGI("stacja", "Adres DNS: http://%s.local", App.get_name().c_str());
+                ESP_LOGI("stacja", "=========================================");
+              }
+      web_server:
+        sorting_group_id: group_diag
+    ssid:
+      name: "Połączone Wi-Fi"
+      web_server:
+        sorting_group_id: group_diag
+
+  - platform: debug
+    reset_reason:
+      name: "Reset Reason"
+      web_server:
+        sorting_group_id: group_diag
+
+# ============================================================================
+# KONFIGURACJA Z PANELU WWW (TRWAŁA W NVS)
+# ============================================================================
+text:
+  - platform: template
+    name: "Własne X-Sensor (opcjonalne, np. esp32-...)"
+    id: custom_sc_id
+    mode: text
+    optimistic: true
+    restore_value: true
+    initial_value: ""
+    max_length: 32
+    on_value:
+      then:
+        - component.update: link_madavi
+    web_server:
+      sorting_group_id: group_config
+      sorting_weight: 2
+
+  - platform: template
+    name: "openSenseMap Box ID"
+    id: osm_box_id
+    mode: text
+    optimistic: true
+    restore_value: true
+    initial_value: ""
+    max_length: 32
+    on_value:
+      then:
+        - component.update: link_osm
+    web_server:
+      sorting_group_id: group_config
+      sorting_weight: 10
+
+  - platform: template
+    name: "openSenseMap Access Token (opcjonalny)"
+    id: osm_access_token
+    mode: text
+    optimistic: true
+    restore_value: true
+    initial_value: ""
+    max_length: 128
+    web_server:
+      sorting_group_id: group_config
+      sorting_weight: 11
+
+  - platform: template
+    name: "openSenseMap ID - PM1"
+    id: osm_pm1_id
+    mode: text
+    optimistic: true
+    restore_value: true
+    initial_value: ""
+    max_length: 32
+    web_server:
+      sorting_group_id: group_config
+      sorting_weight: 12
+
+  - platform: template
+    name: "openSenseMap ID - PM10"
+    id: osm_pm10_id
+    mode: text
+    optimistic: true
+    restore_value: true
+    initial_value: ""
+    max_length: 32
+    web_server:
+      sorting_group_id: group_config
+      sorting_weight: 13
+
+  - platform: template
+    name: "openSenseMap ID - PM2.5"
+    id: osm_pm25_id
+    mode: text
+    optimistic: true
+    restore_value: true
+    initial_value: ""
+    max_length: 32
+    web_server:
+      sorting_group_id: group_config
+      sorting_weight: 14
+
+  - platform: template
+    name: "openSenseMap ID - Temperatura"
+    id: osm_temp_id
+    mode: text
+    optimistic: true
+    restore_value: true
+    initial_value: ""
+    max_length: 32
+    web_server:
+      sorting_group_id: group_config
+      sorting_weight: 15
+
+  - platform: template
+    name: "openSenseMap ID - Wilgotność"
+    id: osm_hum_id
+    mode: text
+    optimistic: true
+    restore_value: true
+    initial_value: ""
+    max_length: 32
+    web_server:
+      sorting_group_id: group_config
+      sorting_weight: 16
+
+switch:
+  - platform: template
+    name: "Wysyłaj: Sensor.Community"
+    id: enable_sensor_community
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    web_server:
+      sorting_group_id: group_config
+      sorting_weight: 20
+
+  - platform: template
+    name: "Wysyłaj: Madavi"
+    id: enable_madavi
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    web_server:
+      sorting_group_id: group_config
+      sorting_weight: 21
+
+  - platform: template
+    name: "Wysyłaj: openSenseMap"
+    id: enable_opensensemap
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    web_server:
+      sorting_group_id: group_config
+      sorting_weight: 22
+
+button:
+  - platform: template
+    name: "Wyślij dane teraz (test)"
+    on_press:
+      - script.execute: send_all_data
+    web_server:
+      sorting_group_id: group_config
+      sorting_weight: 30
+
+  - platform: template
+    name: "Resetuj tylko Wi-Fi (zachowaj ID)"
+    on_press:
+      - lambda: |-
+          ESP_LOGW("stacja", "Czyszczenie zapisanych danych Wi-Fi (ID pozostaja zachowane)...");
+          wifi::global_wifi_component->save_wifi_sta("", "");
+      - delay: 500ms
+      - lambda: |-
+          App.safe_reboot();
+    web_server:
+      sorting_group_id: group_config
+      sorting_weight: 31
+
+  - platform: factory_reset
+    name: "Pełny reset fabryczny (Wi-Fi + ID)"
+    web_server:
+      sorting_group_id: group_diag
+
+# ============================================================================
+# HARMONOGRAM I WYSYŁKA DANYCH
+# ============================================================================
+interval:
+  - interval: 145s
+    then:
+      - script.execute: send_all_data
+
+  - interval: 15s
+    then:
+      - if:
+          condition:
+            not:
+              wifi.connected:
+          then:
+            - script.execute: log_device_identity
+
+script:
+  - id: log_device_identity
+    then:
+      - lambda: |-
+          std::string mac = get_mac_address();
+          std::string suffix = mac.length() >= 6 ? mac.substr(mac.length() - 6) : mac;
+          ESP_LOGI("stacja", "=========================================");
+          ESP_LOGI("stacja", "Hotspot (AP SSID): %s", App.get_name().c_str());
+          ESP_LOGI("stacja", "Koncowka MAC (AP): %s", suffix.c_str());
+          ESP_LOGI("stacja", "Pelny MAC / ID SC: %s", mac.c_str());
+          ESP_LOGI("stacja", "=========================================");
+
+  - id: send_all_data
+    mode: single
+    then:
+      - if:
+          condition:
+            wifi.connected:
+          then:
+            - lambda: |-
+                auto trim = [](std::string s) {
+                  size_t a = s.find_first_not_of(" \t\r\n");
+                  if (a == std::string::npos) return std::string("");
+                  size_t b = s.find_last_not_of(" \t\r\n");
+                  return s.substr(a, b - a + 1);
+                };
+                std::string custom = trim(id(custom_sc_id).state);
+                id(active_x_sensor) = custom.empty()
+                  ? ("esp32-" + get_mac_address())
+                  : custom;
+                id(active_osm_token) = trim(id(osm_access_token).state);
+
+            # --- 1. SENSOR.COMMUNITY: PYŁY PMS5003 (Pin 1) ---
+            - if:
+                condition:
+                  lambda: |-
+                    return id(enable_sensor_community).state &&
+                           !std::isnan(id(pm_1_0).state) &&
+                           !std::isnan(id(pm_2_5).state) &&
+                           !std::isnan(id(pm_10_0).state);
+                then:
+                  - http_request.post:
+                      url: "http://api.sensor.community/v1/push-sensor-data/"
+                      request_headers:
+                        X-Pin: "1"
+                        X-Sensor: !lambda 'return id(active_x_sensor).c_str();'
+                        Content-Type: "application/json"
+                      body: !lambda |-
+                        char buf[256];
+                        snprintf(buf, sizeof(buf),
+                          "{\"software_version\":\"esphome-pms5003-c3\",\"sensordatavalues\":["
+                          "{\"value_type\":\"P0\",\"value\":\"%.1f\"},"
+                          "{\"value_type\":\"P2\",\"value\":\"%.1f\"},"
+                          "{\"value_type\":\"P1\",\"value\":\"%.1f\"}"
+                          "]}",
+                          id(pm_1_0).state, id(pm_2_5).state, id(pm_10_0).state
+                        );
+                        return std::string(buf);
+                  - delay: 1s
+
+            # --- 2. SENSOR.COMMUNITY: SHT40 TEMP + WILGOTNOŚĆ (Pin 7) ---
+            - if:
+                condition:
+                  lambda: |-
+                    return id(enable_sensor_community).state &&
+                           !std::isnan(id(temp_sht40).state) &&
+                           !std::isnan(id(hum_sht40).state);
+                then:
+                  - http_request.post:
+                      url: "http://api.sensor.community/v1/push-sensor-data/"
+                      request_headers:
+                        X-Pin: "7"
+                        X-Sensor: !lambda 'return id(active_x_sensor).c_str();'
+                        Content-Type: "application/json"
+                      body: !lambda |-
+                        char buf[256];
+                        snprintf(buf, sizeof(buf),
+                          "{\"software_version\":\"esphome-pms5003-c3\",\"sensordatavalues\":["
+                          "{\"value_type\":\"temperature\",\"value\":\"%.2f\"},"
+                          "{\"value_type\":\"humidity\",\"value\":\"%.2f\"}"
+                          "]}",
+                          id(temp_sht40).state, id(hum_sht40).state
+                        );
+                        return std::string(buf);
+                  - delay: 1s
+
+            # --- 3. MADAVI: PYŁY PMS5003 (Pin 1) ---
+            - if:
+                condition:
+                  lambda: |-
+                    return id(enable_madavi).state &&
+                           !std::isnan(id(pm_1_0).state) &&
+                           !std::isnan(id(pm_2_5).state) &&
+                           !std::isnan(id(pm_10_0).state);
+                then:
+                  - http_request.post:
+                      url: "http://api-rrd.madavi.de/data.php"
+                      request_headers:
+                        X-Pin: "1"
+                        X-Sensor: !lambda 'return id(active_x_sensor).c_str();'
+                        Content-Type: "application/json"
+                      body: !lambda |-
+                        char buf[256];
+                        snprintf(buf, sizeof(buf),
+                          "{\"software_version\":\"esphome-pms5003-c3\",\"sensordatavalues\":["
+                          "{\"value_type\":\"PMS_P0\",\"value\":\"%.1f\"},"
+                          "{\"value_type\":\"PMS_P2\",\"value\":\"%.1f\"},"
+                          "{\"value_type\":\"PMS_P1\",\"value\":\"%.1f\"}"
+                          "]}",
+                          id(pm_1_0).state, id(pm_2_5).state, id(pm_10_0).state
+                        );
+                        return std::string(buf);
+                  - delay: 1s
+
+            # --- 4. MADAVI: SHT40 TEMP + WILGOTNOŚĆ (Pin 7) ---
+            - if:
+                condition:
+                  lambda: |-
+                    return id(enable_madavi).state &&
+                           !std::isnan(id(temp_sht40).state) &&
+                           !std::isnan(id(hum_sht40).state);
+                then:
+                  - http_request.post:
+                      url: "http://api-rrd.madavi.de/data.php"
+                      request_headers:
+                        X-Pin: "7"
+                        X-Sensor: !lambda 'return id(active_x_sensor).c_str();'
+                        Content-Type: "application/json"
+                      body: !lambda |-
+                        char buf[256];
+                        snprintf(buf, sizeof(buf),
+                          "{\"software_version\":\"esphome-pms5003-c3\",\"sensordatavalues\":["
+                          "{\"value_type\":\"SHT3X_temperature\",\"value\":\"%.2f\"},"
+                          "{\"value_type\":\"SHT3X_humidity\",\"value\":\"%.2f\"}"
+                          "]}",
+                          id(temp_sht40).state, id(hum_sht40).state
+                        );
+                        return std::string(buf);
+                  - delay: 1s
+
+            # --- 5. OPENSENSEMAP: WSZYSTKO W JEDNYM ŻĄDANIU HTTPS ---
+            - if:
+                condition:
+                  lambda: |-
+                    auto trim = [](std::string s) {
+                      size_t a = s.find_first_not_of(" \t\r\n");
+                      if (a == std::string::npos) return std::string("");
+                      size_t b = s.find_last_not_of(" \t\r\n");
+                      return s.substr(a, b - a + 1);
+                    };
+                    if (!id(enable_opensensemap).state || trim(id(osm_box_id).state).empty()) return false;
+                    return (!trim(id(osm_pm1_id).state).empty() && !std::isnan(id(pm_1_0).state)) ||
+                           (!trim(id(osm_pm10_id).state).empty() && !std::isnan(id(pm_10_0).state)) ||
+                           (!trim(id(osm_pm25_id).state).empty() && !std::isnan(id(pm_2_5).state)) ||
+                           (!trim(id(osm_temp_id).state).empty() && !std::isnan(id(temp_sht40).state)) ||
+                           (!trim(id(osm_hum_id).state).empty() && !std::isnan(id(hum_sht40).state));
+                then:
+                  - http_request.post:
+                      url: !lambda |-
+                        auto trim = [](std::string s) {
+                          size_t a = s.find_first_not_of(" \t\r\n");
+                          if (a == std::string::npos) return std::string("");
+                          size_t b = s.find_last_not_of(" \t\r\n");
+                          return s.substr(a, b - a + 1);
+                        };
+                        return "https://api.opensensemap.org/boxes/" + trim(id(osm_box_id).state) + "/data";
+                      request_headers:
+                        Content-Type: "application/json; charset=utf-8"
+                        Authorization: !lambda 'return id(active_osm_token).c_str();'
+                      body: !lambda |-
+                        auto trim = [](std::string s) {
+                          size_t a = s.find_first_not_of(" \t\r\n");
+                          if (a == std::string::npos) return std::string("");
+                          size_t b = s.find_last_not_of(" \t\r\n");
+                          return s.substr(a, b - a + 1);
+                        };
+                        std::string json = "[";
+                        bool first = true;
+                        auto add_val = [&](const std::string &raw_sid, float val) {
+                          std::string sid = trim(raw_sid);
+                          if (sid.empty() || std::isnan(val)) return;
+                          char vbuf[16];
+                          snprintf(vbuf, sizeof(vbuf), "%.2f", val);
+                          if (!first) json += ",";
+                          json += "{\"sensor\":\"" + sid + "\",\"value\":\"" + std::string(vbuf) + "\"}";
+                          first = false;
+                        };
+                        add_val(id(osm_pm1_id).state, id(pm_1_0).state);
+                        add_val(id(osm_pm10_id).state, id(pm_10_0).state);
+                        add_val(id(osm_pm25_id).state, id(pm_2_5).state);
+                        add_val(id(osm_temp_id).state, id(temp_sht40).state);
+                        add_val(id(osm_hum_id).state, id(hum_sht40).state);
+                        json += "]";
+                        return json;
