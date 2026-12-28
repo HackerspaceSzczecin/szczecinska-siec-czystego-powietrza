@@ -1,0 +1,6 @@
+.esphome/
+.pio/
+secrets.yaml
+*.bin
+*.elf
+*.map
